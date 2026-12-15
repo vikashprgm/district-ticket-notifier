@@ -2,31 +2,30 @@ import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
 from curl_cffi import requests
 
-# --- Configuration (override via GitHub Secrets / Env Vars) ---
+# --- Configuration ---
 MOVIE_URL = os.environ.get(
     "MOVIE_URL",
     "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-kanpur-MV176735?frmtid=Mm5dpqTqJz",
 )
+# Single date to watch (YYYY-MM-DD). Leave empty to only watch the page's default date.
+TARGET_DATE = os.environ.get("TARGET_DATE", "2026-12-17").strip()
+
 RESEND_API_KEY = os.environ["RESEND_API_KEY"]
 TO_EMAIL = os.environ["TO_EMAIL"]
-# Use "onboarding@resend.dev" if you haven't verified a custom domain on Resend yet
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "District Watcher <onboarding@resend.dev>")
 
-# Optional filters (comma-separated, leave empty to track everything)
-# e.g. TARGET_DATES="2026-12-17,2026-12-18"
-TARGET_DATES = [d.strip() for d in os.environ.get("TARGET_DATES", "").split(",") if d.strip()]
-# e.g. CINEMA_FILTER="Z Square,Rave Moti"
+# Optional comma-separated cinema filter (e.g. "Z Square,Rave Moti")
 CINEMA_FILTER = [c.strip().lower() for c in os.environ.get("CINEMA_FILTER", "").split(",") if c.strip()]
 
-# Set to "true" if you want an email on the very first run to test Resend
-NOTIFY_ON_FIRST_RUN = os.environ.get("NOTIFY_ON_FIRST_RUN", "false").lower() == "true"
+# Optional proxy for GitHub Actions (e.g. "http://user:pass@host:port" or "socks5://127.0.0.1:40000")
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 
+NOTIFY_ON_FIRST_RUN = "true"
 STATE_FILE = Path("seen_shows.json")
 
 HEADERS = {
@@ -88,14 +87,23 @@ def parse_shows(block: dict) -> dict[str, dict]:
             continue
 
         for s in cinema.get("sessions", []):
-            show_id = s.get("encSessionId") or f"{s.get('cid')}-{s.get('sid')}-{s.get('showDate')}-{s.get('showTimeText')}"
+            show_date = s.get("showDate", "")
+            if TARGET_DATE and show_date != TARGET_DATE:
+                continue
+
+            show_id = s.get("encSessionId") or f"{s.get('cid')}-{s.get('sid')}-{show_date}-{s.get('showTimeText')}"
             prices = [a.get("price") for a in s.get("areas", []) if a.get("price") is not None]
-            price_range = f"₹{min(prices)}–₹{max(prices)}" if prices else "N/A"
+            if prices:
+                lo, hi = min(prices), max(prices)
+                price_range = f"₹{lo}" if lo == hi else f"₹{lo}–₹{hi}"
+            else:
+                price_range = "N/A"
 
             shows[show_id] = {
                 "cinema": cinema_name,
-                "date": s.get("showDate", ""),
+                "date": show_date,
                 "time": s.get("showTimeText", ""),
+                "time_iso": s.get("showTimeISO", ""),
                 "format": s.get("scrnFmt", ""),
                 "audi": s.get("audi", ""),
                 "label": s.get("premiumLabel", ""),
@@ -106,33 +114,17 @@ def parse_shows(block: dict) -> dict[str, dict]:
     return shows
 
 
-def fetch_all_shows() -> tuple[str, dict[str, dict]]:
-    all_shows: dict[str, dict] = {}
+def fetch_shows_for_day() -> tuple[str, dict[str, dict]]:
+    url = with_query_param(MOVIE_URL, fromdate=TARGET_DATE) if TARGET_DATE else MOVIE_URL
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
-    with requests.Session(impersonate="chrome") as session:
-        first_data = fetch_next_data(session, MOVIE_URL)
-        first_block = extract_movie_session_block(first_data, MOVIE_URL)
+    with requests.Session(impersonate="chrome", proxies=proxies) as session:
+        data = fetch_next_data(session, url)
+        block = extract_movie_session_block(data, url)
+        movie_name = block.get("meta", {}).get("movie", {}).get("name", "Movie")
+        shows = parse_shows(block)
 
-        movie_name = first_block.get("meta", {}).get("movie", {}).get("name", "Movie")
-        selected_date = first_block.get("meta", {}).get("selectedShowDate", "")
-        show_dates = first_block.get("meta", {}).get("showDates", [])
-
-        if not TARGET_DATES or selected_date in TARGET_DATES:
-            all_shows.update(parse_shows(first_block))
-
-        remaining_dates = [
-            d for d in show_dates
-            if d != selected_date and (not TARGET_DATES or d in TARGET_DATES)
-        ]
-
-        for date_str in remaining_dates:
-            time.sleep(1.2)  # polite delay between date requests
-            date_url = with_query_param(MOVIE_URL, fromdate=date_str)
-            data = fetch_next_data(session, date_url)
-            block = extract_movie_session_block(data, date_url)
-            all_shows.update(parse_shows(block))
-
-    return movie_name, all_shows
+    return movie_name, shows
 
 
 def send_email(movie_name: str, new_shows: dict[str, dict]) -> None:
@@ -142,18 +134,19 @@ def send_email(movie_name: str, new_shows: dict[str, dict]) -> None:
 
     rows_html = []
     for (date_str, cinema), items in sorted(grouped.items()):
-        items.sort(key=lambda x: x["time"])
+        items.sort(key=lambda x: x["time_iso"] or x["time"])
         show_lines = "".join(
-            f"<li><b>{i['time']}</b> — {i['format']} ({i['lang']}) | {i['audi']} "
-            f"{('· ' + i['label']) if i['label'] else ''} | {i['price']} "
+            f"<li><b>{i['time']}</b> — {i['format']} ({i['lang']}) | {i['audi']}"
+            f"{(' · ' + i['label']) if i['label'] else ''} | {i['price']} "
             f"({i['avail']} seats)</li>"
             for i in items
         )
         rows_html.append(f"<h3>{date_str} — {cinema}</h3><ul>{show_lines}</ul>")
 
+    link = with_query_param(MOVIE_URL, fromdate=TARGET_DATE) if TARGET_DATE else MOVIE_URL
     html = f"""
     <h2>New shows listed for {movie_name} ({len(new_shows)} new)</h2>
-    <p><a href="{MOVIE_URL}">Book on District.in &rarr;</a></p>
+    <p><a href="{link}">Book on District.in &rarr;</a></p>
     {''.join(rows_html)}
     """
 
@@ -166,7 +159,7 @@ def send_email(movie_name: str, new_shows: dict[str, dict]) -> None:
         json={
             "from": FROM_EMAIL,
             "to": [TO_EMAIL],
-            "subject": f"🎬 {len(new_shows)} new show(s) for {movie_name}",
+            "subject": f"🎬 {len(new_shows)} new show(s) for {movie_name} ({TARGET_DATE or 'latest'})",
             "html": html,
         },
         timeout=15,
@@ -180,8 +173,8 @@ def main() -> None:
     is_first_run = not STATE_FILE.exists()
     seen_ids: set[str] = set(json.loads(STATE_FILE.read_text())) if not is_first_run else set()
 
-    movie_name, current_shows = fetch_all_shows()
-    print(f"Fetched {len(current_shows)} total shows for {movie_name}")
+    movie_name, current_shows = fetch_shows_for_day()
+    print(f"Fetched {len(current_shows)} show(s) for {movie_name} on {TARGET_DATE or 'default date'}")
 
     new_shows = {sid: info for sid, info in current_shows.items() if sid not in seen_ids}
 
@@ -194,7 +187,7 @@ def main() -> None:
     if not is_first_run or NOTIFY_ON_FIRST_RUN:
         send_email(movie_name, new_shows)
     else:
-        print("First run: seeding seen_shows.json without emailing (set NOTIFY_ON_FIRST_RUN=true to override).")
+        print("First run: seeding seen_shows.json without emailing.")
 
     updated_seen = sorted(seen_ids | set(current_shows.keys()))
     STATE_FILE.write_text(json.dumps(updated_seen, indent=2) + "\n")
