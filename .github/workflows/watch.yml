@@ -1,0 +1,45 @@
+name: Watch District.in Shows
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: # lets you trigger manually from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  check-shows:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check for new listings
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
+          MOVIE_URL: ${{ vars.MOVIE_URL }}
+          TARGET_DATES: ${{ vars.TARGET_DATES }}
+          CINEMA_FILTER: ${{ vars.CINEMA_FILTER }}
+        run: python watcher.py
+
+      - name: Save updated state
+        run: |
+          if [ -n "$(git status --porcelain seen_shows.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add seen_shows.json
+            git commit -m "chore: update seen_shows.json"
+            git push
+          fi
